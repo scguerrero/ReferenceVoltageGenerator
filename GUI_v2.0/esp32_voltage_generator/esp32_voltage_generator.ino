@@ -12,10 +12,20 @@ Flash command:
 #include <SPI.h>
 #include <esp_timer.h>
 
+// The TFT shares the Feather's SPI bus (same SCK pin as the Nano link). Set to 0 to skip every
+// TFT access, so SCK only toggles for real SPI commands (use when scoping the clock).
+#define TFT_ENABLED 1
+
+// Diagnostic: after boot, clock SPI back-to-back for DIAG_BURST_MS so SCK is a steady 1 MHz square
+// wave for scoping, and print the SPI pins in use. Set to 0 for normal operation.
+#define DIAG_SPI_BURST 0
+#define DIAG_BURST_MS 15000
+
 Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
 
 // SPI pin definitions
 #define NANO_CS_PIN 12 // chip select (pins 5/6 are Bank 1 I2C)
+#define CS_ACTIVE_LEVEL HIGH // CS is HIGH while an SPI message is sent, LOW otherwise
 #define RST_PIN 11 // reset
 #define RST_ACTIVE_LEVEL HIGH // PSEC6 RESET: pull high, then low (design doc section 6, Clock Test)
 
@@ -253,8 +263,8 @@ void setup() {
   // Initialize the custom CS pin as an output
   pinMode(NANO_CS_PIN, OUTPUT);
 
-  // SPI CS lines are active LOW; keep it HIGH to start deselected
-  digitalWrite(NANO_CS_PIN, HIGH);
+  // CS idles inactive (LOW); it is raised only while a message is sent
+  digitalWrite(NANO_CS_PIN, !CS_ACTIVE_LEVEL);
 
   // Reset line idles inactive
   pinMode(RST_PIN, OUTPUT);
@@ -271,6 +281,7 @@ void setup() {
   pinMode(TFT_BACKLITE, OUTPUT);
   digitalWrite(TFT_BACKLITE, HIGH);
 
+#if TFT_ENABLED
   // Init display: 135x240, landscape
   tft.init(135, 240);
   tft.setRotation(1);
@@ -280,6 +291,7 @@ void setup() {
   tft.setTextSize(2);
   tft.setCursor(0, 0);
   tft.println("Initializing...");
+#endif
 
   // Hardware I2C buses
   Wire.begin(BANK0_SDA, BANK0_SCL);
@@ -307,9 +319,21 @@ void setup() {
   // Bring up the level-shifter rails so SPI and trigger work without the GUI
   levelShifterInit();
 
+#if TFT_ENABLED
   tft.fillScreen(ST77XX_BLACK);
   tft.setCursor(0, 0);
   tft.println("Ready to receive.");
+#endif
+
+#if DIAG_SPI_BURST
+  Serial.printf("DIAG: SPI pins SCK=%d MOSI=%d MISO=%d CS=%d TFT=%d\n", SCK, MOSI, MISO, NANO_CS_PIN, TFT_ENABLED);
+  Serial.printf("DIAG: 1 MHz SPI burst for %d ms starting now\n", DIAG_BURST_MS);
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
+  uint32_t diagStart = millis();
+  while (millis() - diagStart < DIAG_BURST_MS) SPI.transfer(0xAA);
+  SPI.endTransaction();
+  Serial.println("DIAG: burst done");
+#endif
 }
 
 // =============================================================================
@@ -322,7 +346,7 @@ const uint8_t SPI_MAX_BYTES = 8;
 void spiTransfer(const uint8_t *data, uint8_t count) {
   // Send data at 1MHz, MSBFIRST, SPI_MODE0
   SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
-  digitalWrite(NANO_CS_PIN, LOW);
+  digitalWrite(NANO_CS_PIN, CS_ACTIVE_LEVEL);
 
   for (uint8_t i = 0; i < count; i++) {
     uint8_t rx = SPI.transfer(data[i]);
@@ -330,7 +354,7 @@ void spiTransfer(const uint8_t *data, uint8_t count) {
     Serial.println(rx, HEX); // newline after each byte
   }
 
-  digitalWrite(NANO_CS_PIN, HIGH);
+  digitalWrite(NANO_CS_PIN, !CS_ACTIVE_LEVEL);
   SPI.endTransaction();
 }
 
@@ -370,6 +394,9 @@ const uint8_t CMD_TRIG = 0x03;
 const uint8_t CMD_CH9_RST = 0x04;
 
 void showDacUpdate(uint8_t channel, uint8_t reg, uint16_t code) {
+#if !TFT_ENABLED
+  return;
+#endif
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextSize(3);
 
@@ -423,6 +450,13 @@ void handleSpiCommand(const uint8_t *msg) {
 const uint8_t MAX_MSG_LEN = 2 + SPI_MAX_BYTES;
 
 void loop() {
+#if DIAG_SPI_BURST
+  static uint32_t diagLast = 0;
+  if (millis() - diagLast >= 1000) { // repeat so a serial capture started at any time catches it
+    diagLast = millis();
+    Serial.printf("DIAG: SPI pins SCK=%d MOSI=%d MISO=%d CS=%d TFT=%d\n", SCK, MOSI, MISO, NANO_CS_PIN, TFT_ENABLED);
+  }
+#endif
   static uint8_t msg[MAX_MSG_LEN];
   static uint8_t have = 0; // bytes of the current message received so far
   static uint8_t need = 0; // total length of the current message (0 = not known yet)
